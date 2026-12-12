@@ -29,12 +29,18 @@ namespace FolderIconEditor
         static string oldFile = @"C:\Windows\SystemResources\imageres.dll.mun.old";
         static string newFile = @"C:\Windows\SystemResources\imageres.dll.mun.new";
         static string tempFile = Path.Combine(Path.GetTempPath(), "imageres.dll.mun");
+        static string BackupDir = $@"{appParts}\Backup";         // copies of the original imageres.dll.mun, one per Windows build
+        const string RestoreMarker = "::restore-original::";     // returned by the picker when Restore Default is pressed
         static string Option = "";
 
         static string sSetup = "Select folder style:";
         static string sOK = "OK";
         static string sBuildError = "Windows 11 required";
         static string sBuiltInMissing = "Built-in icons not found.\n\nThey should be in the AppParts\\BuiltIn folder.";
+        static string sNoBackup = "No backup of the original file was found for this Windows build.\n\nThe half-cover style will be applied instead.";
+        static string sBackupDone = "Backup saved for Windows build {0}.";
+        static string sBackupExists = "A backup for this Windows build already exists.";
+        static string sBackupFailed = "The backup could not be saved.";
 
         static float ScaleFactor = GetScale();
         static bool Dark = isDark();
@@ -115,6 +121,30 @@ namespace FolderIconEditor
                     case "/applytrusted":
                         if (args.Length < 2) return;
                         if (IsValidStyleIcon(args[1])) ReplaceIcon(args[1]);
+                        break;
+
+                    // Save a copy of the current (unmodified) system file: FolderIconEditor.exe /backup
+                    case "/backup":
+                        BackupOriginal();
+                        break;
+
+                    // Put the backed-up original file back: FolderIconEditor.exe /restore
+                    case "/restore":
+                        RunUAC(myExe, "/restoreUAC");
+                        break;
+
+                    case "/restoreuac":
+                        if (!File.Exists(BackupFile())) return;
+                        KillExplorer();
+                        RunMeTrusted("/RestoreTrusted");
+                        Thread.Sleep(1000);
+                        ResetThumbCache();
+                        Thread.Sleep(1000);
+                        Process.Start("explorer.exe");
+                        break;
+
+                    case "/restoretrusted":
+                        RestoreFromBackup();
                         break;
 
                     case "/installtrusted":
@@ -255,7 +285,24 @@ namespace FolderIconEditor
             if (custom.Length > 0)
             {
                 string chosen = StylePicker.Show(sSetup, myName, custom);
-                if (chosen != null) RunUAC(myExe, $"/applyUAC \"{chosen}\"");
+                if (chosen == null) return;
+
+                if (chosen == RestoreMarker)
+                {
+                    // Prefer the real original file; fall back to the half-cover icon if there is no backup for this build
+                    if (File.Exists(BackupFile()))
+                    {
+                        RunUAC(myExe, "/restoreUAC");
+                    }
+                    else
+                    {
+                        CustomMessageBox.Show(sNoBackup, myName);
+                        RunUAC(myExe, $"/applyUAC \"{iconHalf}\"");
+                    }
+                    return;
+                }
+
+                RunUAC(myExe, $"/applyUAC \"{chosen}\"");
                 return;
             }
 
@@ -334,6 +381,67 @@ namespace FolderIconEditor
 
             proc = Process.GetProcessesByName("TrustedInstaller");
             TrustedInstaller.Run(proc[0].Id, $"\"{myExe}\" {action}");
+        }
+
+        // Windows version, e.g. 26300.9974. A backup is only valid for the exact build it was taken from.
+        static string GetBuildId()
+        {
+            string NTkey = @"HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion";
+            string build = Registry.GetValue(NTkey, "CurrentBuild", "").ToString();
+            object ubr = Registry.GetValue(NTkey, "UBR", 0);
+            return $"{build}.{ubr}";
+        }
+
+        static string BackupFile()
+        {
+            return Path.Combine(BackupDir, "imageres.dll.mun." + GetBuildId());
+        }
+
+        // Copy the current system file into AppParts\Backup. Only run this while the file is unmodified.
+        static void BackupOriginal()
+        {
+            try
+            {
+                Directory.CreateDirectory(BackupDir);
+                string target = BackupFile();
+                if (File.Exists(target))
+                {
+                    CustomMessageBox.Show(sBackupExists, myName);
+                    return;
+                }
+                File.Copy(munFile, target, false);
+                CustomMessageBox.Show(string.Format(sBackupDone, GetBuildId()), myName);
+            }
+            catch (Exception ex)
+            {
+                CustomMessageBox.Show(sBackupFailed + "\n\n" + ex.Message, myName);
+            }
+        }
+
+        // Runs as TrustedInstaller: swap the backed-up original back in, the same way ReplaceIcon swaps in a patched copy
+        static void RestoreFromBackup()
+        {
+            try
+            {
+                string backup = BackupFile();
+                if (!File.Exists(backup)) return;
+
+                File.Copy(backup, newFile, true);
+
+                if (File.Exists(newFile))
+                {
+                    if (File.Exists(oldFile)) File.Delete(oldFile);
+                    File.Move(munFile, oldFile);
+                    File.Move(newFile, munFile);
+                    File.Delete(oldFile);
+                }
+            }
+            catch (Exception ex)
+            {
+                AllocConsole();
+                Console.WriteLine("Error: " + ex.Message);
+                Console.ReadLine();
+            }
         }
 
         static void ReplaceIcon(string icon)
@@ -751,7 +859,7 @@ namespace FolderIconEditor
                 buttonApply.Anchor = AnchorStyles.Top | AnchorStyles.Right;
                 buttonApply.Click += (s, e) => Accept();
 
-                // Restores the stock Windows half-cover thumbnail style in one click
+                // Restores the original Windows file from the backup (or the half-cover style if there is none)
                 buttonRestore = new Button();
                 buttonRestore.Text = "Restore Default";
                 buttonRestore.Width = (int)(120 * ScaleFactor);
@@ -761,7 +869,7 @@ namespace FolderIconEditor
                 buttonRestore.Anchor = AnchorStyles.Top | AnchorStyles.Left;
                 buttonRestore.Click += (s, e) =>
                 {
-                    SelectedIcon = iconHalf;
+                    SelectedIcon = RestoreMarker;
                     DialogResult = DialogResult.OK;
                     Close();
                 };
