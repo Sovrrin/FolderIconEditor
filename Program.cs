@@ -1,6 +1,7 @@
-using Microsoft.Win32;
+﻿using Microsoft.Win32;
 using System;
 using System.Collections.Generic;
+using System.Security.Cryptography;
 using System.Diagnostics;
 using System.IO;
 using System.Windows.Forms;
@@ -339,12 +340,16 @@ namespace FolderIconEditor
             try
             {
                 RunMeTrusted(trustedArgs);
-                FlushIconCache();
+                ResetThumbCache();
             }
             finally
             {
                 Process.Start("explorer.exe");
             }
+
+            // Give the new Explorer a moment, then ask the shell to refresh its icons
+            Thread.Sleep(2000);
+            RefreshShellIcons();
         }
 
         static void KillExplorer()
@@ -365,9 +370,8 @@ namespace FolderIconEditor
             Thread.Sleep(300);
         }
 
-        static void FlushIconCache()
+        static void RefreshShellIcons()
         {
-            ResetThumbCache();
             try
             {
                 using (Process p = Process.Start(new ProcessStartInfo
@@ -448,32 +452,44 @@ namespace FolderIconEditor
             return Path.Combine(BackupDir, "declined." + GetBuildId());
         }
 
-        // Tracks whether imageres.dll.mun has been modified on this build so a patched copy isn't backed up as clean
-        static string PatchedMarkerFile()
+        // SHA-256 hashes of the system file as this app left it after each patch, kept in AppParts\Backup\patched.hashes.
+        // If the file on disk matches one of them it is still a patched copy and must not be saved as the Windows default.
+        // This keeps working across Windows updates and sfc repairs: a different file simply doesn't match.
+        static string PatchedHashFile()
         {
-            return Path.Combine(BackupDir, "patched." + GetBuildId());
+            return Path.Combine(BackupDir, "patched.hashes");
+        }
+
+        static string HashOfFile(string path)
+        {
+            using (SHA256 sha = SHA256.Create())
+            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                return BitConverter.ToString(sha.ComputeHash(fs)).Replace("-", "");
+            }
         }
 
         static bool IsPatched()
         {
-            try { return File.Exists(PatchedMarkerFile()); }
-            catch { return false; }
+            try
+            {
+                if (!File.Exists(PatchedHashFile())) return false;
+                string current = HashOfFile(munFile);
+                foreach (string line in File.ReadAllLines(PatchedHashFile()))
+                {
+                    if (line.Trim().Equals(current, StringComparison.OrdinalIgnoreCase)) return true;
+                }
+            }
+            catch { }
+            return false;
         }
 
-        static void MarkPatched(bool patched)
+        static void RecordPatchedHash()
         {
             try
             {
-                string marker = PatchedMarkerFile();
-                if (patched)
-                {
-                    Directory.CreateDirectory(BackupDir);
-                    File.WriteAllText(marker, "");
-                }
-                else if (File.Exists(marker))
-                {
-                    File.Delete(marker);
-                }
+                Directory.CreateDirectory(BackupDir);
+                File.AppendAllText(PatchedHashFile(), HashOfFile(munFile) + Environment.NewLine);
             }
             catch { }
         }
@@ -542,7 +558,6 @@ namespace FolderIconEditor
                     File.Move(munFile, oldFile);
                     File.Move(newFile, munFile);
                     File.Delete(oldFile);
-                    MarkPatched(false);
                 }
             }
             catch (Exception ex)
@@ -559,6 +574,7 @@ namespace FolderIconEditor
             {
                 File.Copy(munFile, tempFile, true);
 
+                bool finished;
                 using (Process p = new Process())
                 {
                     p.StartInfo.FileName = ResourceHacker;
@@ -566,7 +582,22 @@ namespace FolderIconEditor
                     p.StartInfo.UseShellExecute = false;
                     p.StartInfo.CreateNoWindow = true;
                     p.Start();
-                    p.WaitForExit(15000);
+                    finished = p.WaitForExit(15000);
+                    if (!finished)
+                    {
+                        try { p.Kill(); } catch { }
+                    }
+                }
+
+                // Only continue if Resource Hacker finished and the result is a sensible size
+                FileInfo patchedInfo = new FileInfo(tempFile);
+                FileInfo currentInfo = new FileInfo(munFile);
+                if (!finished || !patchedInfo.Exists || patchedInfo.Length < currentInfo.Length * 0.9)
+                {
+                    AllocConsole();
+                    Console.WriteLine("Resource Hacker did not finish correctly. No changes were made.");
+                    Console.ReadLine();
+                    return;
                 }
 
                 File.Copy(tempFile, newFile, true);
@@ -577,7 +608,7 @@ namespace FolderIconEditor
                     File.Move(munFile, oldFile);
                     File.Move(newFile, munFile);
                     File.Delete(oldFile);
-                    MarkPatched(true);
+                    RecordPatchedHash();
                 }
                 else
                 {
@@ -1130,7 +1161,7 @@ namespace FolderIconEditor
             const int PROC_THREAD_ATTRIBUTE_PARENT_PROCESS = 0x00020000;
 
             const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
-            const uint CREATE_NO_CONSOLE = 0x00000010;
+            const uint CREATE_NEW_CONSOLE = 0x00000010;
 
             var pInfo = new PROCESS_INFORMATION();
             var siEx = new STARTUPINFOEX();
@@ -1159,7 +1190,7 @@ namespace FolderIconEditor
                 ts.nLength = Marshal.SizeOf(ts);
 
                 // lpCommandLine was used instead of lpApplicationName to allow for arguments to be passed
-                bool ret = CreateProcess(null, binaryPath, ref ps, ref ts, true, EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_CONSOLE, IntPtr.Zero, null, ref siEx, out pInfo);
+                bool ret = CreateProcess(null, binaryPath, ref ps, ref ts, true, EXTENDED_STARTUPINFO_PRESENT | CREATE_NEW_CONSOLE, IntPtr.Zero, null, ref siEx, out pInfo);
 
                 if (ret && pInfo.hProcess != IntPtr.Zero)
                 {
