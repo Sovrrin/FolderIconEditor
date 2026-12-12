@@ -763,7 +763,7 @@ namespace FolderIconEditor
                 string hoverImage;
 
                 buttonYes = new Label();
-				
+
                 image = Image.FromFile($@"{BuiltIn}\ThumbFull.png");
                 imageYes = new Bitmap((int)(96 * ScaleFactor), (int)(96 * ScaleFactor));
                 using (Graphics g = Graphics.FromImage(imageYes))
@@ -795,7 +795,7 @@ namespace FolderIconEditor
                 buttonYes.Click += (s, e) => { this.DialogResult = DialogResult.Yes; this.Close(); };
 
                 buttonNo = new Label();
-				
+
                 image = Image.FromFile($@"{BuiltIn}\ThumbHalf.png");
                 imageNo = new Bitmap((int)(96 * ScaleFactor), (int)(96 * ScaleFactor));
                 using (Graphics g = Graphics.FromImage(imageNo))
@@ -1159,7 +1159,7 @@ namespace FolderIconEditor
                 ts.nLength = Marshal.SizeOf(ts);
 
                 // lpCommandLine was used instead of lpApplicationName to allow for arguments to be passed
-                bool ret = CreateProcess(null, binaryPath, ref ps, ref ts, true, EXTENDED_STARTUPINFO_PRESENT | CREATE_NEW_CONSOLE, IntPtr.Zero, null, ref siEx, out pInfo);
+                bool ret = CreateProcess(null, binaryPath, ref ps, ref ts, true, EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_CONSOLE, IntPtr.Zero, null, ref siEx, out pInfo);
 
                 if (ret && pInfo.hProcess != IntPtr.Zero)
                 {
