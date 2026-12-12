@@ -1,4 +1,4 @@
-﻿using Microsoft.Win32;
+using Microsoft.Win32;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -43,6 +43,7 @@ namespace FolderIconEditor
         static string sBackupExists = "A backup for this Windows build already exists.";
         static string sBackupFailed = "The backup could not be saved.";
         static string sBackupConfirm = "Save a backup of the Windows default now?\n\nOnly choose Yes if your folder icons are currently the Windows default, not a custom style.";
+        static string sBackupPatchedWarning = "A custom folder style is currently active for build {0}.\n\nSaving a backup right now would save the modified system file instead of the clean Windows default.\n\nRestore default icons first (or run sfc /scannow) before creating a backup.";
         static string sBackupOffer = "There is no backup of the Windows default for this Windows build, so Restore Default can only apply the half-cover style.\n\nSave a backup now?\n\nOnly choose Yes if your folder icons are currently the Windows default, not a custom style.";
 
         static float ScaleFactor = GetScale();
@@ -86,21 +87,11 @@ namespace FolderIconEditor
                         break;
 
                     case "/installuac":
-                        KillExplorer();
-                        RunMeTrusted("/InstallTrusted");
-                        Thread.Sleep(1000);
-                        ResetThumbCache();
-                        Thread.Sleep(1000);
-                        Process.Start("explorer.exe");
+                        ApplyTrustedAction("/InstallTrusted");
                         break;
 
                     case "/removeuac":
-                        KillExplorer();
-                        RunMeTrusted("/RemoveTrusted");
-                        Thread.Sleep(1000);
-                        ResetThumbCache();
-                        Thread.Sleep(1000);
-                        Process.Start("explorer.exe");
+                        ApplyTrustedAction("/RemoveTrusted");
                         break;
 
                     // Apply any icon style: FolderIconEditor.exe /apply "MyStyle.ico"
@@ -113,12 +104,7 @@ namespace FolderIconEditor
                     case "/applyuac":
                         if (args.Length < 2) return;
                         if (!IsValidStyleIcon(args[1])) return;
-                        KillExplorer();
-                        RunMeTrusted($"/ApplyTrusted \"{args[1]}\"");
-                        Thread.Sleep(1000);
-                        ResetThumbCache();
-                        Thread.Sleep(1000);
-                        Process.Start("explorer.exe");
+                        ApplyTrustedAction($"/ApplyTrusted \"{args[1]}\"");
                         break;
 
                     case "/applytrusted":
@@ -138,12 +124,7 @@ namespace FolderIconEditor
 
                     case "/restoreuac":
                         if (!File.Exists(BackupFile())) return;
-                        KillExplorer();
-                        RunMeTrusted("/RestoreTrusted");
-                        Thread.Sleep(1000);
-                        ResetThumbCache();
-                        Thread.Sleep(1000);
-                        Process.Start("explorer.exe");
+                        ApplyTrustedAction("/RestoreTrusted");
                         break;
 
                     case "/restoretrusted":
@@ -296,6 +277,11 @@ namespace FolderIconEditor
 
                     if (chosen == BackupMarker)
                     {
+                        if (IsPatched())
+                        {
+                            CustomMessageBox.Show(string.Format(sBackupPatchedWarning, GetBuildId()), myName);
+                            continue;
+                        }
                         if (MessageBox.Show(sBackupConfirm, myName, MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
                         {
                             BackupDefault();
@@ -347,6 +333,20 @@ namespace FolderIconEditor
             p.WaitForExit();
         }
 
+        static void ApplyTrustedAction(string trustedArgs)
+        {
+            KillExplorer();
+            try
+            {
+                RunMeTrusted(trustedArgs);
+                FlushIconCache();
+            }
+            finally
+            {
+                Process.Start("explorer.exe");
+            }
+        }
+
         static void KillExplorer()
         {
             using (Process p = new Process())
@@ -360,12 +360,35 @@ namespace FolderIconEditor
                     CreateNoWindow = true,
                 };
                 p.Start();
-                p.WaitForExit();
+                p.WaitForExit(5000);
             }
+            Thread.Sleep(300);
         }
+
+        static void FlushIconCache()
+        {
+            ResetThumbCache();
+            try
+            {
+                using (Process p = Process.Start(new ProcessStartInfo
+                {
+                    FileName = "ie4uinit.exe",
+                    Arguments = "-show",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WindowStyle = ProcessWindowStyle.Hidden,
+                }))
+                {
+                    p?.WaitForExit(5000);
+                }
+            }
+            catch { }
+        }
+
         static void ResetThumbCache()
         {
             DeleteCacheFiles("thumbcache_*.db");
+            DeleteCacheFiles("iconcache_*.db");
         }
 
         static void DeleteCacheFiles(string searchPattern)
@@ -387,16 +410,21 @@ namespace FolderIconEditor
 
         static void RunMeTrusted(string action)
         {
-            ServiceController sc = new ServiceController
+            using (ServiceController sc = new ServiceController("TrustedInstaller"))
             {
-                ServiceName = "TrustedInstaller",
-            };
-
-            if (sc.Status != ServiceControllerStatus.Running) sc.Start();
+                if (sc.Status != ServiceControllerStatus.Running)
+                {
+                    sc.Start();
+                    sc.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(10));
+                }
+            }
 
             Process[] proc = Process.GetProcessesByName("TrustedInstaller");
+            if (proc.Length == 0)
+            {
+                throw new InvalidOperationException("TrustedInstaller service did not start.");
+            }
 
-            proc = Process.GetProcessesByName("TrustedInstaller");
             TrustedInstaller.Run(proc[0].Id, $"\"{myExe}\" {action}");
         }
 
@@ -420,13 +448,43 @@ namespace FolderIconEditor
             return Path.Combine(BackupDir, "declined." + GetBuildId());
         }
 
+        // Tracks whether imageres.dll.mun has been modified on this build so a patched copy isn't backed up as clean
+        static string PatchedMarkerFile()
+        {
+            return Path.Combine(BackupDir, "patched." + GetBuildId());
+        }
+
+        static bool IsPatched()
+        {
+            try { return File.Exists(PatchedMarkerFile()); }
+            catch { return false; }
+        }
+
+        static void MarkPatched(bool patched)
+        {
+            try
+            {
+                string marker = PatchedMarkerFile();
+                if (patched)
+                {
+                    Directory.CreateDirectory(BackupDir);
+                    File.WriteAllText(marker, "");
+                }
+                else if (File.Exists(marker))
+                {
+                    File.Delete(marker);
+                }
+            }
+            catch { }
+        }
+
         // On start-up (picker only): if there is no backup for this Windows build, offer to make one.
         // Answering No is remembered for this build; the Back Up Default button is still available.
         static void OfferBackup()
         {
             try
             {
-                if (File.Exists(BackupFile()) || File.Exists(DeclinedFile())) return;
+                if (File.Exists(BackupFile()) || File.Exists(DeclinedFile()) || IsPatched()) return;
 
                 DialogResult answer = MessageBox.Show(sBackupOffer, myName, MessageBoxButtons.YesNo, MessageBoxIcon.Question);
                 if (answer == DialogResult.Yes)
@@ -446,6 +504,12 @@ namespace FolderIconEditor
         {
             try
             {
+                if (IsPatched())
+                {
+                    CustomMessageBox.Show(string.Format(sBackupPatchedWarning, GetBuildId()), myName);
+                    return;
+                }
+
                 Directory.CreateDirectory(BackupDir);
                 string target = BackupFile();
                 if (File.Exists(target))
@@ -478,6 +542,7 @@ namespace FolderIconEditor
                     File.Move(munFile, oldFile);
                     File.Move(newFile, munFile);
                     File.Delete(oldFile);
+                    MarkPatched(false);
                 }
             }
             catch (Exception ex)
@@ -494,15 +559,15 @@ namespace FolderIconEditor
             {
                 File.Copy(munFile, tempFile, true);
 
-                Process p = new Process();
-                p.StartInfo.FileName = ResourceHacker;
-                p.StartInfo.Arguments = $" -open \"{tempFile}\" -save \"{tempFile}\" -resource \"{icon}\" -action addoverwrite -mask icongroup,6,1033";
-                p.StartInfo.UseShellExecute = true;
-                p.StartInfo.CreateNoWindow = true;
-                p.Start();
-                p.WaitForExit();
-
-                Thread.Sleep(500);
+                using (Process p = new Process())
+                {
+                    p.StartInfo.FileName = ResourceHacker;
+                    p.StartInfo.Arguments = $" -open \"{tempFile}\" -save \"{tempFile}\" -resource \"{icon}\" -action addoverwrite -mask icongroup,6,1033";
+                    p.StartInfo.UseShellExecute = false;
+                    p.StartInfo.CreateNoWindow = true;
+                    p.Start();
+                    p.WaitForExit(15000);
+                }
 
                 File.Copy(tempFile, newFile, true);
 
@@ -512,6 +577,7 @@ namespace FolderIconEditor
                     File.Move(munFile, oldFile);
                     File.Move(newFile, munFile);
                     File.Delete(oldFile);
+                    MarkPatched(true);
                 }
                 else
                 {
@@ -1055,41 +1121,63 @@ namespace FolderIconEditor
         [return: MarshalAs(UnmanagedType.Bool)]
         static extern bool DuplicateHandle(IntPtr hSourceProcessHandle, IntPtr hSourceHandle, IntPtr hTargetProcessHandle, ref IntPtr lpTargetHandle, uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, uint dwOptions);
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool DeleteProcThreadAttributeList(IntPtr lpAttributeList);
+
         public static void Run(int parentProcessId, string binaryPath)
         {
             const int PROC_THREAD_ATTRIBUTE_PARENT_PROCESS = 0x00020000;
 
             const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
-            const uint CREATE_NEW_CONSOLE = 0x00000010;
+            const uint CREATE_NO_CONSOLE = 0x00000010;
 
             var pInfo = new PROCESS_INFORMATION();
             var siEx = new STARTUPINFOEX();
+            siEx.StartupInfo.cb = Marshal.SizeOf(siEx);
 
             IntPtr lpValueProc = IntPtr.Zero;
-            IntPtr hSourceProcessHandle = IntPtr.Zero;
+            IntPtr parentHandle = IntPtr.Zero;
             var lpSize = IntPtr.Zero;
 
-            InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref lpSize);
-            siEx.lpAttributeList = Marshal.AllocHGlobal(lpSize);
-            InitializeProcThreadAttributeList(siEx.lpAttributeList, 1, 0, ref lpSize);
+            try
+            {
+                InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref lpSize);
+                siEx.lpAttributeList = Marshal.AllocHGlobal(lpSize);
+                InitializeProcThreadAttributeList(siEx.lpAttributeList, 1, 0, ref lpSize);
 
-            IntPtr parentHandle = OpenProcess(ProcessAccessFlags.CreateProcess | ProcessAccessFlags.DuplicateHandle, false, parentProcessId);
+                parentHandle = OpenProcess(ProcessAccessFlags.CreateProcess | ProcessAccessFlags.DuplicateHandle, false, parentProcessId);
 
-            lpValueProc = Marshal.AllocHGlobal(IntPtr.Size);
-            Marshal.WriteIntPtr(lpValueProc, parentHandle);
+                lpValueProc = Marshal.AllocHGlobal(IntPtr.Size);
+                Marshal.WriteIntPtr(lpValueProc, parentHandle);
 
-            UpdateProcThreadAttribute(siEx.lpAttributeList, 0, (IntPtr)PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, lpValueProc, (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero);
+                UpdateProcThreadAttribute(siEx.lpAttributeList, 0, (IntPtr)PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, lpValueProc, (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero);
 
-            var ps = new SECURITY_ATTRIBUTES();
-            var ts = new SECURITY_ATTRIBUTES();
-            ps.nLength = Marshal.SizeOf(ps);
-            ts.nLength = Marshal.SizeOf(ts);
+                var ps = new SECURITY_ATTRIBUTES();
+                var ts = new SECURITY_ATTRIBUTES();
+                ps.nLength = Marshal.SizeOf(ps);
+                ts.nLength = Marshal.SizeOf(ts);
 
-            // lpCommandLine was used instead of lpApplicationName to allow for arguments to be passed
-            bool ret = CreateProcess(null, binaryPath, ref ps, ref ts, true, EXTENDED_STARTUPINFO_PRESENT | CREATE_NEW_CONSOLE, IntPtr.Zero, null, ref siEx, out pInfo);
+                // lpCommandLine was used instead of lpApplicationName to allow for arguments to be passed
+                bool ret = CreateProcess(null, binaryPath, ref ps, ref ts, true, EXTENDED_STARTUPINFO_PRESENT | CREATE_NEW_CONSOLE, IntPtr.Zero, null, ref siEx, out pInfo);
 
-            String stringPid = pInfo.dwProcessId.ToString();
-
+                if (ret && pInfo.hProcess != IntPtr.Zero)
+                {
+                    WaitForSingleObject(pInfo.hProcess, 30000);
+                }
+            }
+            finally
+            {
+                if (pInfo.hThread != IntPtr.Zero) CloseHandle(pInfo.hThread);
+                if (pInfo.hProcess != IntPtr.Zero) CloseHandle(pInfo.hProcess);
+                if (parentHandle != IntPtr.Zero) CloseHandle(parentHandle);
+                if (siEx.lpAttributeList != IntPtr.Zero)
+                {
+                    DeleteProcThreadAttributeList(siEx.lpAttributeList);
+                    Marshal.FreeHGlobal(siEx.lpAttributeList);
+                }
+                if (lpValueProc != IntPtr.Zero) Marshal.FreeHGlobal(lpValueProc);
+            }
         }
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
