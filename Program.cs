@@ -29,18 +29,21 @@ namespace FolderIconEditor
         static string oldFile = @"C:\Windows\SystemResources\imageres.dll.mun.old";
         static string newFile = @"C:\Windows\SystemResources\imageres.dll.mun.new";
         static string tempFile = Path.Combine(Path.GetTempPath(), "imageres.dll.mun");
-        static string BackupDir = $@"{appParts}\Backup";         // copies of the original imageres.dll.mun, one per Windows build
-        const string RestoreMarker = "::restore-original::";     // returned by the picker when Restore Default is pressed
+        static string BackupDir = $@"{appParts}\Backup";         // copies of the default imageres.dll.mun, one per Windows build
+        const string RestoreMarker = "::restore-default::";      // returned by the picker when Restore Default is pressed
+        const string BackupMarker = "::backup-default::";        // returned by the picker when Back Up Default is pressed
         static string Option = "";
 
         static string sSetup = "Select folder style:";
         static string sOK = "OK";
         static string sBuildError = "Windows 11 required";
         static string sBuiltInMissing = "Built-in icons not found.\n\nThey should be in the AppParts\\BuiltIn folder.";
-        static string sNoBackup = "No backup of the original file was found for this Windows build.\n\nThe half-cover style will be applied instead.";
-        static string sBackupDone = "Backup saved for Windows build {0}.";
+        static string sNoBackup = "No backup of the Windows default was found for this Windows build.\n\nThe half-cover style will be applied instead.";
+        static string sBackupDone = "Backup of the Windows default saved for build {0}.";
         static string sBackupExists = "A backup for this Windows build already exists.";
         static string sBackupFailed = "The backup could not be saved.";
+        static string sBackupConfirm = "Save a backup of the Windows default now?\n\nOnly choose Yes if your folder icons are currently the Windows default, not a custom style.";
+        static string sBackupOffer = "There is no backup of the Windows default for this Windows build, so Restore Default can only apply the half-cover style.\n\nSave a backup now?\n\nOnly choose Yes if your folder icons are currently the Windows default, not a custom style.";
 
         static float ScaleFactor = GetScale();
         static bool Dark = isDark();
@@ -125,10 +128,10 @@ namespace FolderIconEditor
 
                     // Save a copy of the current (unmodified) system file: FolderIconEditor.exe /backup
                     case "/backup":
-                        BackupOriginal();
+                        BackupDefault();
                         break;
 
-                    // Put the backed-up original file back: FolderIconEditor.exe /restore
+                    // Put the backed-up Windows default file back: FolderIconEditor.exe /restore
                     case "/restore":
                         RunUAC(myExe, "/restoreUAC");
                         break;
@@ -284,26 +287,40 @@ namespace FolderIconEditor
             string[] custom = GetCustomStyles();
             if (custom.Length > 0)
             {
-                string chosen = StylePicker.Show(sSetup, myName, custom);
-                if (chosen == null) return;
+                OfferBackup();
 
-                if (chosen == RestoreMarker)
+                while (true)
                 {
-                    // Prefer the real original file; fall back to the half-cover icon if there is no backup for this build
-                    if (File.Exists(BackupFile()))
+                    string chosen = StylePicker.Show(sSetup, myName, custom);
+                    if (chosen == null) return;
+
+                    if (chosen == BackupMarker)
                     {
-                        RunUAC(myExe, "/restoreUAC");
+                        if (MessageBox.Show(sBackupConfirm, myName, MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+                        {
+                            BackupDefault();
+                        }
+                        continue;   // back to the picker
                     }
-                    else
+
+                    if (chosen == RestoreMarker)
                     {
-                        CustomMessageBox.Show(sNoBackup, myName);
-                        RunUAC(myExe, $"/applyUAC \"{iconHalf}\"");
+                        // Prefer the real Windows default file; fall back to the half-cover icon if there is no backup for this build
+                        if (File.Exists(BackupFile()))
+                        {
+                            RunUAC(myExe, "/restoreUAC");
+                        }
+                        else
+                        {
+                            CustomMessageBox.Show(sNoBackup, myName);
+                            RunUAC(myExe, $"/applyUAC \"{iconHalf}\"");
+                        }
+                        return;
                     }
+
+                    RunUAC(myExe, $"/applyUAC \"{chosen}\"");
                     return;
                 }
-
-                RunUAC(myExe, $"/applyUAC \"{chosen}\"");
-                return;
             }
 
             DialogResult result = TwoChoiceBox.Show(sSetup, myName, "", "");
@@ -398,7 +415,34 @@ namespace FolderIconEditor
         }
 
         // Copy the current system file into AppParts\Backup. Only run this while the file is unmodified.
-        static void BackupOriginal()
+        static string DeclinedFile()
+        {
+            return Path.Combine(BackupDir, "declined." + GetBuildId());
+        }
+
+        // On start-up (picker only): if there is no backup for this Windows build, offer to make one.
+        // Answering No is remembered for this build; the Back Up Default button is still available.
+        static void OfferBackup()
+        {
+            try
+            {
+                if (File.Exists(BackupFile()) || File.Exists(DeclinedFile())) return;
+
+                DialogResult answer = MessageBox.Show(sBackupOffer, myName, MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                if (answer == DialogResult.Yes)
+                {
+                    BackupDefault();
+                }
+                else
+                {
+                    Directory.CreateDirectory(BackupDir);
+                    File.WriteAllText(DeclinedFile(), "");
+                }
+            }
+            catch { }
+        }
+
+        static void BackupDefault()
         {
             try
             {
@@ -418,7 +462,7 @@ namespace FolderIconEditor
             }
         }
 
-        // Runs as TrustedInstaller: swap the backed-up original back in, the same way ReplaceIcon swaps in a patched copy
+        // Runs as TrustedInstaller: swap the backed-up default back in, the same way ReplaceIcon swaps in a patched copy
         static void RestoreFromBackup()
         {
             try
@@ -775,6 +819,7 @@ namespace FolderIconEditor
             private Button buttonApply;
             private Button buttonCancel;
             private Button buttonRestore;
+            private Button buttonBackup;
             private int imgSize;
             public string SelectedIcon = null;
             private int cellWidth;
@@ -859,7 +904,7 @@ namespace FolderIconEditor
                 buttonApply.Anchor = AnchorStyles.Top | AnchorStyles.Right;
                 buttonApply.Click += (s, e) => Accept();
 
-                // Restores the original Windows file from the backup (or the half-cover style if there is none)
+                // Restores the Windows default file from the backup (or the half-cover style if there is none)
                 buttonRestore = new Button();
                 buttonRestore.Text = "Restore Default";
                 buttonRestore.Width = (int)(120 * ScaleFactor);
@@ -877,6 +922,22 @@ namespace FolderIconEditor
                 bottom.Controls.Add(buttonApply);
                 bottom.Controls.Add(buttonCancel);
                 bottom.Controls.Add(buttonRestore);
+
+                // Saves a copy of the current Windows default file (asks for confirmation first)
+                buttonBackup = new Button();
+                buttonBackup.Text = "Back Up Default";
+                buttonBackup.Width = (int)(120 * ScaleFactor);
+                buttonBackup.Height = (int)(28 * ScaleFactor);
+                buttonBackup.Left = buttonRestore.Left + buttonRestore.Width + (int)(8 * ScaleFactor);
+                buttonBackup.Top = (int)(8 * ScaleFactor);
+                buttonBackup.Anchor = AnchorStyles.Top | AnchorStyles.Left;
+                buttonBackup.Click += (s, e) =>
+                {
+                    SelectedIcon = BackupMarker;
+                    DialogResult = DialogResult.OK;
+                    Close();
+                };
+                bottom.Controls.Add(buttonBackup);
                 CancelButton = buttonCancel;
 
                 if (Dark)
@@ -886,7 +947,7 @@ namespace FolderIconEditor
                     ForeColor = Color.White;
                     list.BackColor = Color.FromArgb(32, 32, 32);
                     list.ForeColor = Color.White;
-                    foreach (Button b in new Button[] { buttonApply, buttonCancel, buttonRestore })
+                    foreach (Button b in new Button[] { buttonApply, buttonCancel, buttonRestore, buttonBackup })
                     {
                         b.FlatStyle = FlatStyle.Flat;
                         b.BackColor = Color.FromArgb(60, 60, 60);
